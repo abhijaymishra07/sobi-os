@@ -33,7 +33,7 @@ struct big {
 };
 
 static struct slab *slabs[NCLASS];
-static struct big bigs[64];
+static struct big bigs[256];
 static uint64_t heap_next = VMM_HEAP_BASE;
 static struct kheap_stats stats;
 

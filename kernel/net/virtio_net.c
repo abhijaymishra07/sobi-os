@@ -4,6 +4,13 @@
 #include <sobi/string.h>
 #include <sobi/log.h>
 #include <sobi/compiler.h>
+#include <sobi/irq.h>
+#include <sobi/apic.h>
+#include <sobi/console.h>
+#include <sobi/interrupt.h>
+#include <sobi/cpu.h>
+
+#define VIRTIO_NET_VEC 0x32
 
 #define PCI_ADDR 0xCF8
 #define PCI_DATA 0xCFC
@@ -31,6 +38,25 @@ static struct virtq vq[2];
 static uint16_t io_base;
 static int dev_ready;
 static uint8_t tx_used[VIRTIO_BUFS];
+static volatile uint64_t virtio_irqs;
+static int irq_logged;
+
+static void virtio_net_irq(struct int_frame *frame)
+{
+    (void)frame;
+    virtio_irqs++;
+    virtio_net_poll();
+    if (!irq_logged) {
+        irq_logged = 1;
+        pr_info("virtio", "net irq");
+    }
+    apic_eoi();
+}
+
+uint64_t virtio_net_irq_count(void)
+{
+    return virtio_irqs;
+}
 
 static uint32_t pci_read(uint8_t bus, uint8_t dev, uint8_t func, uint8_t off)
 {
@@ -256,8 +282,11 @@ void virtio_net_poll(void)
     struct virtq *q = &vq[0];
     uint16_t idx;
     uint16_t n;
+    uint64_t flags;
     if (!dev_ready || !q->ready)
         return;
+    flags = cpu_read_flags();
+    cpu_cli();
     (void)inb((uint16_t)(io_base + 19));
     idx = rd16(q->used + 2);
     n = q->qsz < VIRTIO_BUFS ? q->qsz : VIRTIO_BUFS;
@@ -271,6 +300,8 @@ void virtio_net_poll(void)
             vq_kick(q, (uint16_t)id);
     }
     tx_reclaim();
+    if (flags & 0x200)
+        cpu_sti();
 }
 
 static int dev_match(uint16_t device)
@@ -347,6 +378,18 @@ int virtio_net_init(void)
         return -1;
     }
     outb((uint16_t)(io_base + 18), 1 | 2 | 4);
+    {
+        uint8_t line = (uint8_t)(pci_read(bus, dev, func, 0x3C) & 0xFFu);
+        uint16_t cmd = pci_read16(bus, dev, func, 4);
+        cmd |= 0x7;
+        cmd &= (uint16_t)~(1u << 10);
+        pci_write(bus, dev, func, 4, cmd);
+        if (line == 0 || line == 0xFF)
+            line = 11;
+        irq_register(VIRTIO_NET_VEC, virtio_net_irq);
+        ioapic_route(line, VIRTIO_NET_VEC);
+        pr_info("virtio", "net irq line %u vec %#x", line, VIRTIO_NET_VEC);
+    }
     dev_ready = 1;
     pr_info("virtio", "net port %#x", io_base);
     return 0;

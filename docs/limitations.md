@@ -4,20 +4,16 @@ What the kernel does not do yet, and sharp edges in what it does.
 
 ## Not implemented
 
-- One CPU and one run queue; APs stay parked. There is no `fork` or `exec`;
-  programs are started with `spawn` or `SYS_PIPELINE`.
-- `spawn` runs the child synchronously inside the parent's syscall; only
-  `SYS_PIPELINE` (and the kernel `elf_spawn` helpers) run processes
-  concurrently. Pipelines are limited to two stages.
-- sobifs works on a virtio-blk disk but is not mounted into the VFS, so user
-  programs cannot see it. Only one disk is used (block device 0).
-- The network stack has no socket syscalls; it is reachable only from kernel
-  code. virtio-blk and virtio-net are polled (no MSI or IRQ), and both use
-  the legacy virtio transport.
+- One CPU and one run queue; APs stay parked. No SMP, IOMMU, or namespaces.
+- Pipelines are limited to two stages (`SYS_PIPELINE`).
+- Only one virtio-blk disk is used (block device 0). virtio-blk is still polled;
+  virtio-net uses an I/O APIC line plus a poll fallback.
+- No TLS, HTTP, or POSIX completeness. Socket API is a small AF_INET subset.
 - The keyboard handles set-1 scancodes with shift only (no caps lock, ctrl or
   extended keys). The framebuffer console has no cursor and no colours.
-- The heap window is a fixed 64 MiB. There is no demand paging or
-  copy-on-write. `vmm_unmap` does not free the data frame.
+- The heap window is a fixed 64 MiB. Process death walks COW refcounts and
+  frees user trees; `vmm_unmap` of an individual mapping still does not free
+  the data frame unless the caller uses the COW/reset paths.
 
 ## Sharp edges in what exists
 

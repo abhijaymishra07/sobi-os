@@ -32,6 +32,39 @@ static void to_path(char *path, const char *word)
     path[n] = 0;
 }
 
+static char *skip_sp(char *s)
+{
+    while (*s == ' ')
+        s++;
+    return s;
+}
+
+static void strip_redir(char *line, char **inpath, char **outpath)
+{
+    char *p = line;
+    *inpath = 0;
+    *outpath = 0;
+    while (*p) {
+        if (*p == '>' || *p == '<') {
+            int out = *p == '>';
+            *p = 0;
+            p = skip_sp(p + 1);
+            if (out)
+                *outpath = p;
+            else
+                *inpath = p;
+            while (*p && *p != ' ')
+                p++;
+            if (*p) {
+                *p = 0;
+                p++;
+            }
+            continue;
+        }
+        p++;
+    }
+}
+
 static int run_pipeline(char *line)
 {
     char *bar = line;
@@ -40,32 +73,61 @@ static int run_pipeline(char *line)
     if (!*bar)
         return 0;
     *bar = 0;
-    char *right = bar + 1;
-    while (*right == ' ')
-        right++;
+    char *right = skip_sp(bar + 1);
     char a[64];
     char b[64];
-    to_path(a, line);
+    to_path(a, skip_sp(line));
     to_path(b, right);
     if (pipeline(a, b) < 0)
         write(1, "not found\n", 10);
     return 1;
 }
 
+static void apply_redir(const char *inpath, const char *outpath)
+{
+    if (outpath) {
+        long fd = open(outpath, O_CREAT | O_WRONLY);
+        if (fd >= 0) {
+            dup2((int)fd, 1);
+            close((int)fd);
+        }
+    }
+    if (inpath) {
+        long fd = open(inpath, O_RDONLY);
+        if (fd >= 0) {
+            dup2((int)fd, 0);
+            close((int)fd);
+        }
+    }
+}
+
+static void drop_redir(const char *inpath, const char *outpath)
+{
+    if (outpath)
+        close(1);
+    if (inpath)
+        close(0);
+}
+
 static void run_line(char *line)
 {
+    char *inpath;
+    char *outpath;
     while (*line == ' ')
         line++;
     if (!*line)
         return;
     if (run_pipeline(line))
         return;
+    strip_redir(line, &inpath, &outpath);
+    line = skip_sp(line);
     if (starts(line, "exit") && (line[4] == 0 || line[4] == ' '))
         exit(0);
     if (starts(line, "help")) {
         const char *h =
-            "built-ins: help echo pwd uptime clear exit\n"
-            "programs:  ls cat upper hello spin (from /bin)\n"
+            "built-ins: help echo pwd uptime clear mkdir rm ps exit\n"
+            "programs:  ls cat upper hello spin nc (from /bin)\n"
+            "redir:     echo hi > /disk/note   cat < /disk/note\n"
             "pipes:     cat | upper\n";
         write(1, h, (unsigned long)slen(h));
         return;
@@ -99,23 +161,41 @@ static void run_line(char *line)
         write(1, "/\n", 2);
         return;
     }
+    if (starts(line, "mkdir ")) {
+        mkdir(skip_sp(line + 6));
+        return;
+    }
+    if (starts(line, "rm ")) {
+        unlink(skip_sp(line + 3));
+        return;
+    }
+    if (starts(line, "ps") && (line[2] == 0 || line[2] == ' ')) {
+        char buf[512];
+        long n = ps(buf, sizeof(buf));
+        if (n > 0)
+            write(1, buf, (unsigned long)n);
+        return;
+    }
     if (starts(line, "echo")) {
-        const char *rest = line + 4;
-        while (*rest == ' ')
-            rest++;
+        const char *rest = skip_sp(line + 4);
+        apply_redir(inpath, outpath);
         if (*rest)
             write(1, rest, (unsigned long)slen(rest));
         write(1, "\n", 1);
+        drop_redir(inpath, outpath);
         return;
     }
-    char path[64];
-    to_path(path, line);
-    long pid = spawn(path);
-    if (pid < 0) {
-        write(1, "not found\n", 10);
-        return;
+    {
+        char path[64];
+        to_path(path, line);
+        apply_redir(inpath, outpath);
+        long pid = spawn(path);
+        if (pid < 0)
+            write(1, "not found\n", 10);
+        else
+            waitpid(0);
+        drop_redir(inpath, outpath);
     }
-    waitpid();
 }
 
 int main(void)

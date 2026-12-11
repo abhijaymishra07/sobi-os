@@ -9,6 +9,7 @@ run_qemu_test multi "test=multi" "${QEMU_EXIT_PASS}" \
     "boot: ok" \
     "spin done" \
     "multi: two processes ok" \
+    "multi: spawn wait reclaim ok" \
     || failures=$((failures + 1))
 
 if [[ ${failures} -eq 0 ]]; then

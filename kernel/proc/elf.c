@@ -134,10 +134,19 @@ static int map_segment(struct process *proc, const uint8_t *image, const struct 
             return -ENOMEM;
     }
     if (ph->filesz) {
-        uint64_t dest_phys = 0;
-        if (!vmm_translate(ph->vaddr, &dest_phys, NULL))
-            return -ENOEXEC;
-        memcpy((void *)(boot_info->hhdm_offset + dest_phys), image + ph->offset, (size_t)ph->filesz);
+        uint64_t copied = 0;
+        while (copied < ph->filesz) {
+            uint64_t va = ph->vaddr + copied;
+            uint64_t dest_phys = 0;
+            uint64_t in_page = va & (PAGE_SIZE - 1);
+            uint64_t n = ph->filesz - copied;
+            if (n > PAGE_SIZE - in_page)
+                n = PAGE_SIZE - in_page;
+            if (!vmm_translate(va, &dest_phys, NULL))
+                return -ENOEXEC;
+            memcpy((void *)(boot_info->hhdm_offset + dest_phys + in_page), image + ph->offset + copied, (size_t)n);
+            copied += n;
+        }
     }
     (void)proc;
     return 0;
@@ -148,6 +157,7 @@ static void spawn_finish(struct process *proc, int failure)
     if (failure) {
         proc->alive = false;
         proc->exit_status = failure;
+        proc->worker = false;
     }
     if (proc->out_pipe) {
         pipe_close(proc->out_pipe, PIPE_END_WRITE);
@@ -175,6 +185,8 @@ static void spawn_entry(void *arg)
             spawn_finish(proc, 126);
             task_exit(1);
         }
+        if (ph[i].vaddr + ph[i].memsz > proc->brk)
+            proc->brk = (ph[i].vaddr + ph[i].memsz + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1);
     }
     uint64_t stack = pmm_alloc();
     if (!stack || !vmm_map(USER_STACK_TOP - PAGE_SIZE, stack, 1, VMM_USER | VMM_WRITE | VMM_NX)) {
@@ -189,6 +201,7 @@ static void spawn_entry(void *arg)
     proc_enter(proc, entry, USER_STACK_TOP - 16);
     vmm_switch(vmm_kernel_cr3());
     spawn_finish(proc, 0);
+    proc->worker = false;
     kfree(job);
     task_exit(0);
 }
@@ -209,8 +222,21 @@ int elf_spawn(const void *image, size_t len, struct process **out)
     job->proc = proc;
     job->error = 0;
     job->owned = false;
-    if (!task_create(spawn_entry, job, "elf"))
-        return -ENOMEM;
+    proc->worker = true;
+    {
+        struct task *t;
+        preempt_disable();
+        t = task_create(spawn_entry, job, "elf");
+        if (t) {
+            t->proc = proc;
+            t->cr3 = proc->cr3;
+        }
+        preempt_enable();
+        if (!t) {
+            proc->worker = false;
+            return -ENOMEM;
+        }
+    }
     if (out)
         *out = proc;
     return (int)proc->pid;
@@ -231,6 +257,8 @@ static int run_image(struct spawn_job *job)
             vmm_switch(back);
             return -ENOEXEC;
         }
+        if (ph[i].vaddr + ph[i].memsz > proc->brk)
+            proc->brk = (ph[i].vaddr + ph[i].memsz + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1);
     }
     uint64_t stack = pmm_alloc();
     if (!stack || !vmm_map(USER_STACK_TOP - PAGE_SIZE, stack, 1, VMM_USER | VMM_WRITE | VMM_NX)) {
@@ -338,9 +366,80 @@ void elf_self_test(void)
     pr_info("test", "elf: all checks passed");
 }
 
+void fork_self_test(void)
+{
+    struct process *p = NULL;
+    uint64_t frame;
+    uint64_t child_cr3;
+    uint64_t neu = 0;
+    uint64_t flags = 0;
+    uint8_t *alias;
+    frame = pmm_alloc();
+    if (!frame)
+        panic("fork: frame");
+    alias = (uint8_t *)(boot_info->hhdm_offset + frame);
+    memset(alias, 0, PAGE_SIZE);
+    alias[0] = 1;
+    p = proc_create(NULL);
+    if (!p)
+        panic("fork: proc");
+    vmm_switch(p->cr3);
+    if (!vmm_map(0x500000, frame, 1, VMM_USER | VMM_WRITE | VMM_NX))
+        panic("fork: map");
+    child_cr3 = vmm_cow_fork(p->cr3);
+    if (!child_cr3)
+        panic("fork: cow_fork");
+    vmm_switch(child_cr3);
+    if (!vmm_cow_fault(0x500000))
+        panic("fork: cow_fault");
+    if (!vmm_translate(0x500000, &neu, &flags) || neu == frame)
+        panic("fork: still shared");
+    ((uint8_t *)(boot_info->hhdm_offset + neu))[0] = 2;
+    if (alias[0] != 1)
+        panic("fork: parent saw child write");
+    vmm_switch(vmm_kernel_cr3());
+    pr_info("test", "fork: cow ok");
+    p = NULL;
+    if (elf_spawn_path("/bin/exect", &p) < 0 || !p)
+        panic("fork: spawn exect");
+    if (p->exit_status != 0)
+        panic("exec: status %d", p->exit_status);
+    pr_info("test", "exec: hello via exec");
+    p = NULL;
+    if (elf_spawn_path("/bin/demand", &p) < 0 || !p)
+        panic("demand: spawn");
+    if (p->exit_status != 0)
+        panic("demand: status %d", p->exit_status);
+    pr_info("test", "demand: ok");
+}
+
+void bench_self_test(void)
+{
+    unsigned i;
+    uint64_t t0;
+    uint64_t dt;
+    uint64_t sw0 = sched_switch_count();
+    t0 = uptime_ms();
+    for (i = 0; i < 20000; i++)
+        (void)syscall_invoke(SYS_GETPID, 0, 0, 0, 0, 0, 0);
+    dt = uptime_ms() - t0;
+    if (dt == 0)
+        dt = 1;
+    pr_info("bench", "syscall %lu ns", (unsigned long)((dt * 1000000ULL) / 20000ULL));
+    t0 = uptime_ms();
+    for (i = 0; i < 2000; i++)
+        sched_yield();
+    dt = uptime_ms() - t0;
+    sw0 = sched_switch_count() - sw0;
+    if (dt == 0)
+        dt = 1;
+    pr_info("bench", "yield loop %lu ms, %lu switches", (unsigned long)dt, (unsigned long)sw0);
+    pr_info("bench", "pipe bandwidth n/a (see pipe test)");
+}
+
 void shell_self_test(void)
 {
-    const char *script = "echo hi\nls\ncat\ncat | upper\nexit\n";
+    const char *script = "echo hi\necho note > /tmp/note\nmkdir /tmp/d\nps\nls\ncat\ncat | upper\nexit\n";
     for (const char *p = script; *p; p++)
         syscall_push_input(*p);
     struct process *sh = NULL;
@@ -374,6 +473,90 @@ void multi_self_test(void)
     if (a->exit_status != 0 || b->exit_status != 0)
         panic("multi: exit status %d %d", a->exit_status, b->exit_status);
     pr_info("test", "multi: two processes ok");
+    {
+        struct process *kids[8];
+        int i;
+        uint64_t after1;
+        uint64_t after2;
+        for (i = 0; i < 8; i++) {
+            if (elf_spawn_path_async("/bin/hello", NULL, NULL, &kids[i]) < 0)
+                panic("multi: spawn hello");
+        }
+        start = timer_ticks();
+        for (i = 0; i < 8; i++) {
+            while ((kids[i]->alive || kids[i]->worker) && timer_ticks() < start + 400)
+                sched_yield();
+            if (kids[i]->alive || kids[i]->worker)
+                panic("multi: hello hung");
+            proc_destroy(kids[i]);
+        }
+        after1 = pmm_stats().used;
+        for (i = 0; i < 8; i++) {
+            if (elf_spawn_path_async("/bin/hello", NULL, NULL, &kids[i]) < 0)
+                panic("multi: spawn hello 2");
+        }
+        start = timer_ticks();
+        for (i = 0; i < 8; i++) {
+            while ((kids[i]->alive || kids[i]->worker) && timer_ticks() < start + 400)
+                sched_yield();
+            proc_destroy(kids[i]);
+        }
+        after2 = pmm_stats().used;
+        if (after2 > after1 + 16)
+            panic("multi: frames leaked %lu -> %lu", after1, after2);
+        pr_info("test", "multi: spawn wait reclaim ok");
+    }
+}
+
+extern uint64_t exec_entry_rip;
+extern uint64_t exec_entry_rsp;
+extern uint8_t syscall_stopped;
+
+int elf_exec_path(const char *path)
+{
+    struct process *proc = proc_current();
+    void *image = NULL;
+    size_t len = 0;
+    int rc;
+    const struct elf64_ehdr *eh;
+    const struct elf64_phdr *ph;
+    uint64_t stack;
+    uint64_t brk = USER_IMAGE + PAGE_SIZE;
+    if (!proc)
+        return -EINVAL;
+    rc = vfs_slurp(path, &image, &len);
+    if (rc != 0)
+        return rc;
+    rc = elf_validate(image, len);
+    if (rc != 0) {
+        kfree(image);
+        return rc;
+    }
+    vmm_reset_user(proc->cr3);
+    vmm_switch(proc->cr3);
+    eh = image;
+    ph = (const struct elf64_phdr *)((const uint8_t *)image + eh->phoff);
+    for (uint16_t i = 0; i < eh->phnum; i++) {
+        if (ph[i].type != PT_LOAD)
+            continue;
+        if (map_segment(proc, image, &ph[i]) != 0) {
+            kfree(image);
+            return -ENOEXEC;
+        }
+        if (ph[i].vaddr + ph[i].memsz > brk)
+            brk = ph[i].vaddr + ph[i].memsz;
+    }
+    stack = pmm_alloc();
+    if (!stack || !vmm_map(USER_STACK_TOP - PAGE_SIZE, stack, 1, VMM_USER | VMM_WRITE | VMM_NX)) {
+        kfree(image);
+        return -ENOMEM;
+    }
+    proc->brk = (brk + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1);
+    exec_entry_rip = eh->entry;
+    exec_entry_rsp = USER_STACK_TOP - 16;
+    syscall_stopped = 2;
+    kfree(image);
+    return 0;
 }
 
 int elf_spawn_path_async(const char *path, struct pipe *in, struct pipe *out, struct process **out_proc)
@@ -392,16 +575,27 @@ int elf_spawn_path_async(const char *path, struct pipe *in, struct pipe *out, st
     }
     proc->in_pipe = in;
     proc->out_pipe = out;
+    proc->worker = true;
     job->image = image;
     job->len = len;
     job->proc = proc;
     job->error = 0;
     job->owned = true;
-    if (!task_create(spawn_entry, job, "elf")) {
-        kfree(job);
-        kfree(image);
-        spawn_finish(proc, 126);
-        return -ENOMEM;
+    {
+        struct task *t;
+        preempt_disable();
+        t = task_create(spawn_entry, job, "elf");
+        if (t) {
+            t->proc = proc;
+            t->cr3 = proc->cr3;
+        }
+        preempt_enable();
+        if (!t) {
+            kfree(job);
+            kfree(image);
+            spawn_finish(proc, 126);
+            return -ENOMEM;
+        }
     }
     if (out_proc)
         *out_proc = proc;

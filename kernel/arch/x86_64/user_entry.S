@@ -22,6 +22,7 @@ enter_user:
     movq %rsp, syscall_stack_top(%rip)
     movq %rsp, %rdi
     call tss_set_rsp0
+    xorl %eax, %eax
     pushq $0x1b
     pushq %r13
     pushq $0x202

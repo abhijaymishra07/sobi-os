@@ -396,6 +396,27 @@ void vfs_init(void)
     pr_info("vfs", "root %s, tmpfs at /tmp", initramfs_data ? "initramfs" : "tmpfs");
 }
 
+void vfs_bind(const char *name, struct vfs_vnode *vn)
+{
+    struct fsnode *dir;
+    struct fsnode *n;
+    if (!root_vn || !vn || !name)
+        return;
+    dir = node_of(root_vn);
+    if (find_child(dir, name))
+        return;
+    n = kzalloc(sizeof(*n));
+    if (!n)
+        return;
+    copy_name(n->name, name);
+    n->dir = true;
+    n->parent = dir;
+    n->vn = vn;
+    n->next = dir->child;
+    dir->child = n;
+    vn->ref++;
+}
+
 static int split_next(const char **path, char *part)
 {
     const char *s = *path;
@@ -495,19 +516,24 @@ static int walk_parent(const char *path, struct vfs_vnode **dir, char *leaf)
     return 0;
 }
 
+int vfs_alloc_fd(struct vfs_filetable *ft)
+{
+    if (!ft)
+        return -EINVAL;
+    for (int i = 3; i < VFS_MAX_FDS; i++) {
+        if (!ft->files[i].used)
+            return i;
+    }
+    return -EMFILE;
+}
+
 int vfs_open(struct vfs_filetable *ft, const char *path, int flags)
 {
     if (!ft)
         return -EINVAL;
-    int fd = -1;
-    for (int i = 3; i < VFS_MAX_FDS; i++) {
-        if (!ft->files[i].used) {
-            fd = i;
-            break;
-        }
-    }
+    int fd = vfs_alloc_fd(ft);
     if (fd < 0)
-        return -EMFILE;
+        return fd;
     struct vfs_vnode *vn = NULL;
     int rc = walk(path, &vn);
     if (rc == -ENOENT && (flags & O_CREAT)) {
@@ -537,8 +563,11 @@ int vfs_close(struct vfs_filetable *ft, int fd)
     if (!ft || fd < 0 || fd >= VFS_MAX_FDS || !ft->files[fd].used)
         return -EBADF;
     struct vfs_vnode *vn = ft->files[fd].vn;
-    if (vn && vn->ref > 0)
+    if (vn && vn->ref > 0) {
         vn->ref--;
+        if (vn->ref == 0 && vn->drop)
+            vn->drop(vn);
+    }
     memset(&ft->files[fd], 0, sizeof(ft->files[fd]));
     return 0;
 }
@@ -546,6 +575,8 @@ int vfs_close(struct vfs_filetable *ft, int fd)
 int vfs_read(struct vfs_filetable *ft, int fd, void *buf, size_t len)
 {
     if (!ft || fd < 0 || fd >= VFS_MAX_FDS || !ft->files[fd].used)
+        return -EBADF;
+    if (!ft->files[fd].vn || !ft->files[fd].vn->ops || !ft->files[fd].vn->ops->read)
         return -EBADF;
     size_t n = 0;
     int rc = ft->files[fd].vn->ops->read(ft->files[fd].vn, buf, len, ft->files[fd].pos, &n);
@@ -560,6 +591,8 @@ int vfs_write(struct vfs_filetable *ft, int fd, const void *buf, size_t len)
     if (!ft || fd < 0 || fd >= VFS_MAX_FDS || !ft->files[fd].used)
         return -EBADF;
     if ((ft->files[fd].flags & 3) == O_RDONLY)
+        return -EBADF;
+    if (!ft->files[fd].vn || !ft->files[fd].vn->ops || !ft->files[fd].vn->ops->write)
         return -EBADF;
     size_t n = 0;
     int rc = ft->files[fd].vn->ops->write(ft->files[fd].vn, buf, len, ft->files[fd].pos, &n);

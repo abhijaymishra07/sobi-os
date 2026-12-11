@@ -16,13 +16,14 @@
 #include <sobi/syscall.h>
 #include <sobi/vfs.h>
 #include <sobi/elf.h>
+#include <sobi/net.h>
 #include <sobi/test.h>
 #include <sobi/console.h>
 #include <limine.h>
 
 extern volatile struct limine_framebuffer_request limine_fb_req;
 
-#define SOBI_VERSION "0.11.0"
+#define SOBI_VERSION "0.13.0"
 
 void kmain(void) __noreturn;
 
@@ -84,6 +85,9 @@ void kmain(void)
     proc_init();
     syscall_init();
     vfs_init();
+    vfs_mount_disk();
+    if (virtio_net_init() == 0)
+        pr_info("net", "virtio-net up");
 
     pr_info("boot", "boot: ok");
 

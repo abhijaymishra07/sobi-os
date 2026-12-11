@@ -8,6 +8,7 @@ failures=0
 run_qemu_test shell "test=shell" "${QEMU_EXIT_PASS}" \
     "boot: ok" \
     "hi" \
+    "pid ppid" \
     "/bin:" \
     "  sh" \
     "  etc/" \

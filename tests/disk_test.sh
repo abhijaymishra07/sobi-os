@@ -14,12 +14,13 @@ run_qemu_test disk-write "test=disk-write" "${QEMU_EXIT_PASS}" \
     "boot: ok" \
     "virtio-blk: disk 0: 8192 sectors" \
     "block: ramdisk cache ok" \
-    "disk: formatted and wrote /docs/note" \
+    "vfs: sobifs mounted at /disk" \
+    "disk: user wrote /disk/note" \
     || failures=$((failures + 1))
 
 run_qemu_test disk-read "test=disk-read" "${QEMU_EXIT_PASS}" \
     "boot: ok" \
-    "disk: read back after reboot: 'written on boot 1'" \
+    "disk: read back after reboot: 'hello-disk" \
     || failures=$((failures + 1))
 
 if [[ ${failures} -eq 0 ]]; then

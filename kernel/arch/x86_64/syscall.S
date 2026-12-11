@@ -1,20 +1,35 @@
 .section .data
 .global syscall_stack_top
 .global syscall_stopped
+.global syscall_user_rip
+.global syscall_user_rsp
+.global syscall_user_rflags
+.global exec_entry_rip
+.global exec_entry_rsp
 syscall_stack_top:
     .quad 0
 syscall_stopped:
     .byte 0
-
-.section .bss
-.lcomm syscall_user_rsp, 8
+syscall_user_rip:
+    .quad 0
+syscall_user_rsp:
+    .quad 0
+syscall_user_rflags:
+    .quad 0
+exec_entry_rip:
+    .quad 0
+exec_entry_rsp:
+    .quad 0
 
 .section .text
 .global syscall_entry
 .type syscall_entry, @function
 syscall_entry:
+    movq %rcx, syscall_user_rip(%rip)
+    movq %r11, syscall_user_rflags(%rip)
     movq %rsp, syscall_user_rsp(%rip)
     movq syscall_stack_top(%rip), %rsp
+    movb $0, syscall_stopped(%rip)
     pushq %rbp
     pushq %rbx
     pushq %r12
@@ -35,6 +50,8 @@ syscall_entry:
     movq %rsp, %rdi
     call syscall_dispatch
     addq $56, %rsp
+    cmpb $2, syscall_stopped(%rip)
+    je syscall_exec
     cmpb $0, syscall_stopped(%rip)
     jne syscall_to_kernel
     popq %r11
@@ -48,9 +65,24 @@ syscall_entry:
     popq %rbp
     movq %rdx, %rsp
     sysretq
+syscall_exec:
+    addq $56, %rsp
+    xorl %eax, %eax
+    movq exec_entry_rip(%rip), %rcx
+    movq $0x202, %r11
+    movq exec_entry_rsp(%rip), %rsp
+    sysretq
 syscall_to_kernel:
     movq user_return_rsp(%rip), %rsp
     jmp user_resume
 .size syscall_entry, . - syscall_entry
+
+.global fork_return_user
+fork_return_user:
+    xorl %eax, %eax
+    movq %rdi, %rcx
+    movq %rdx, %r11
+    movq %rsi, %rsp
+    sysretq
 
 .section .note.GNU-stack, "", @progbits

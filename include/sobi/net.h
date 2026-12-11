@@ -82,6 +82,7 @@ int dns_parse_a(const uint8_t *msg, size_t len, uint32_t *addr);
 int virtio_net_init(void);
 int virtio_net_tx(const void *frame, size_t len);
 void virtio_net_poll(void);
+uint64_t virtio_net_irq_count(void);
 
 void net_self_test(void);
 void tcp_self_test(void);

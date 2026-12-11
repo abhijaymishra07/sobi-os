@@ -75,10 +75,14 @@ Last updated: Milestone 11 and module integration (2026-11-14).
 | Block layer with write-through sector cache | tested | `disk`: ramdisk round trip and cache hits |
 | virtio-blk (legacy transport, polled) | tested | `disk`: 8192-sector disk attached |
 | sobifs (journalled) on a real disk, survives reboot | tested | `disk`: boot 1 writes `/docs/note`, a separate boot 2 reads it back |
-| sobifs mounted into the VFS for user programs | planned | kernel path API only |
+| sobifs mounted into the VFS for user programs | tested | `disk`: user `/bin/put` writes `/disk/note` |
 | Network stack (ARP, IPv4, ICMP, UDP, TCP, DNS parser) with loopback | tested | `net` |
 | virtio-net (legacy) on QEMU user networking | tested | `net-live`: UDP and TCP echo with host servers |
-| Socket syscalls for user programs | planned | kernel API only |
+| Socket syscalls for user programs | tested | `net-live` via `/bin/nc` |
+| `fork` + copy-on-write, `exec`, demand paging | tested | `fork` scenario |
+| Async `spawn` / `wait` teardown | tested | `multi`: spawn wait reclaim |
+| IRQ virtio-net | tested | `net-live` routes I/O APIC |
+| Syscall / switch benches | tested | `bench` scenario |
 
 ## Planned (initial delivery)
 
@@ -100,5 +104,5 @@ Last updated: Milestone 11 and module integration (2026-11-14).
 
 Persistent filesystem, pipes, networking and the trace layer are now
 **partially implemented** (see the table above for what is missing).
-`fork` with copy-on-write, multicore, security hardening and performance
-measurement remain **planned**.
+`fork` with copy-on-write, demand paging, socket syscalls and `/disk` are
+implemented. Multicore, SMEP/SMAP and POSIX completeness remain **planned**.

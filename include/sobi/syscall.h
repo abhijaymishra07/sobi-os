@@ -22,7 +22,20 @@
 #define SYS_STAT   16
 #define SYS_READDIR 17
 #define SYS_PIPELINE 18
-#define SYS_MAX    19
+#define SYS_SOCKET  19
+#define SYS_BIND    20
+#define SYS_CONNECT 21
+#define SYS_SEND    22
+#define SYS_RECV    23
+#define SYS_FORK    24
+#define SYS_EXEC    25
+#define SYS_PS      26
+#define SYS_DUP2    27
+#define SYS_MAX     28
+
+#define AF_INET     2
+#define SOCK_STREAM 1
+#define SOCK_DGRAM  2
 
 void syscall_init(void);
 int64_t syscall_invoke(uint64_t num, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5);

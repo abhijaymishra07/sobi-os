@@ -963,6 +963,72 @@ int sobifs_write(const char *path, uint64_t off, const void *buf, uint32_t len)
     return (int)done;
 }
 
+int sobifs_is_mounted(void)
+{
+    return mounted ? 1 : 0;
+}
+
+int sobifs_stat_path(const char *path, struct vfs_stat *st)
+{
+    uint32_t ino = 0;
+    int is_dir = 0;
+    struct sobifs_inode node;
+    int rc;
+    if (!mounted || !st)
+        return -EINVAL;
+    rc = lookup_ino(path, &ino, &is_dir);
+    if (rc)
+        return rc;
+    rc = inode_read(ino, &node);
+    if (rc)
+        return rc;
+    memset(st, 0, sizeof(*st));
+    st->mode = is_dir ? VFS_S_IFDIR : VFS_S_IFREG;
+    st->ino = ino;
+    st->size = node.size;
+    return 0;
+}
+
+int sobifs_readdir_path(const char *path, uint64_t index, struct vfs_dirent *out)
+{
+    uint32_t ino = 0;
+    int is_dir = 0;
+    struct sobifs_inode node;
+    uint32_t slots;
+    uint64_t seen = 0;
+    int rc;
+    if (!mounted || !out)
+        return -EINVAL;
+    rc = lookup_ino(path, &ino, &is_dir);
+    if (rc)
+        return rc;
+    if (!is_dir)
+        return -ENOTDIR;
+    rc = inode_read(ino, &node);
+    if (rc)
+        return rc;
+    slots = node.size / (uint32_t)sizeof(struct sobifs_dirent);
+    for (uint32_t i = 0; i < slots; i++) {
+        struct sobifs_dirent de;
+        struct sobifs_inode child;
+        rc = read_bytes(&node, (uint64_t)i * sizeof(de), &de, sizeof(de), 1);
+        if (rc)
+            return rc;
+        if (!de.ino)
+            continue;
+        if (seen == index) {
+            memset(out, 0, sizeof(*out));
+            memcpy(out->name, de.name, sizeof(de.name) < VFS_NAME_MAX ? sizeof(de.name) : VFS_NAME_MAX - 1);
+            out->ino = de.ino;
+            if (inode_read(de.ino, &child) == 0)
+                out->mode = (child.mode & SOBIFS_IFDIR) ? VFS_S_IFDIR : VFS_S_IFREG;
+            return 0;
+        }
+        seen++;
+    }
+    return -ENOENT;
+}
+
 int sobifs_sync(void)
 {
     if (!mounted)

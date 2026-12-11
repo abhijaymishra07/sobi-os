@@ -72,11 +72,11 @@ Returns the parent’s pid, or 0 if there is no parent.
 
 ### `spawn` (3)
 
-`spawn(const char *path)`. Loads the ELF at `path` from the VFS and runs it as
-a child process. The child runs to completion inside the parent's system call
-(nested entry into user mode), then `spawn` returns the child's pid; `wait`
-then returns its exit status. A bad pointer returns `-EFAULT`, a missing file
-`-ENOENT`, and a malformed executable `-ENOEXEC`.
+`spawn(const char *path)`. Loads the ELF at `path` from the VFS and starts it
+as a concurrent child. Returns the child's pid immediately. `wait` reaps it
+and frees the address space. A bad pointer returns `-EFAULT`, a missing file
+`-ENOENT`, and a malformed executable `-ENOEXEC`. Kernel tests still use the
+synchronous `elf_spawn_path` helper.
 
 ### `wait` (4)
 
@@ -174,3 +174,27 @@ concurrent processes, `a`'s fd 1 feeds a kernel pipe and `b`'s fd 0 drains it.
 Each end of the pipe is closed when its process exits, so `b` sees end of file
 after `a` finishes. Returns `b`'s exit status, or a negative errno if either
 program cannot be loaded.
+
+### `socket` (19), `bind` (20), `connect` (21), `send` (22), `recv` (23)
+
+`socket(AF_INET, SOCK_STREAM|SOCK_DGRAM)` returns a file descriptor. `connect`
+blocks until TCP is established (or 5 s). `send`/`recv` (and `read`/`write` on
+the fd) copy through the kernel UDP/TCP sockets. `close` tears the socket down.
+
+### `fork` (24)
+
+Returns 0 in the child and the child's pid in the parent. User pages are
+shared copy-on-write (`VMM_COW`). A write fault copies one frame.
+
+### `exec` (25)
+
+Replaces the current image, keeping pid and open fds. Returns via `sysret` to
+the new entry point (does not nest `enter_user`).
+
+### `ps` (26)
+
+Copies a `pid ppid st` table into a user buffer and returns the byte count.
+
+### `dup2` (27)
+
+Duplicates a descriptor, including onto fd 0/1 for shell redirection.

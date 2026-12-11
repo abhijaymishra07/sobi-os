@@ -14,7 +14,7 @@ Preemptive multitasking · user mode and system calls · pipes · a journalled f
 
 <img src="docs/img/demo.gif" alt="SOBI OS booting and running shell commands, including a pipeline" width="760">
 
-*Real recording: boot, then `help`, `ls`, `cat`, `cat | upper`, `uptime`, `hello`, typed on the emulated PS/2 keyboard and drawn by the kernel's own framebuffer console.*
+*Real recording: boot, then `help`, `ls`, `cat`, `cat | upper`, `uptime`, `hello`. The job-ready path also covers `echo hi > /disk/note`, reboot readback, `/bin/nc`, `fork`/`exec`, and `ps`.*
 
 </div>
 
@@ -32,16 +32,28 @@ Preemptive multitasking · user mode and system calls · pipes · a journalled f
   stacks and `cr3`, blocking pipes, mutexes and semaphores. `cat | upper` runs
   two processes at once joined by a kernel pipe.
 - **Persistent storage.** PCI enumeration, a block layer with a sector cache,
-  a virtio-blk driver, and *sobifs*, a journalled filesystem that replays
-  committed transactions and detects torn journals. Files survive a reboot.
-- **Networking.** Ethernet, ARP, IPv4, ICMP, UDP and TCP (handshake,
-  retransmission, teardown) over a virtio-net driver. CI exchanges real UDP
-  and TCP traffic with servers on the host.
+  a virtio-blk driver, and *sobifs* mounted at `/disk`. User programs
+  `open`/`write` files that survive reboot.
+- **Networking.** Ethernet, ARP, IPv4, ICMP, UDP and TCP over interrupt-driven
+  virtio-net. User programs use `socket`/`connect`/`send`/`recv`; `/bin/nc`
+  talks to the host in CI.
+- **`fork` with copy-on-write, `exec`, demand paging.** Child writes do not
+  appear in the parent; process teardown frees page tables and frames.
 - **Observability.** A trace ring buffer records context switches, system
-  calls and page faults, with a scheduling-latency histogram.
-- **Engineered like production code.** 28 automated QEMU scenarios, `-Werror`
+  calls and page faults, with a scheduling-latency histogram. `make test`
+  prints timings (`test=bench`: about 500 ns per `getpid` on QEMU TCG).
+- **Engineered like production code.** 30+ automated QEMU scenarios, `-Werror`
   with an extended warning set, ELF layout verification, and CI on every push.
   Every milestone is logged with the commands run and the output observed.
+
+Resume bullets:
+
+```text
+SOBI OS — from-scratch x86-64 kernel (C/asm, QEMU, CI)
+• Preemptive scheduler, per-process paging, syscall/sysret, ELF userland and shell
+• Journalled FS on virtio-blk (files persist across reboot); TCP/UDP from user programs
+• fork with copy-on-write; 30+ automated QEMU tests on every push
+```
 
 ## Quick start
 
@@ -58,18 +70,22 @@ Or skip the build: download the ISO from the
 [latest release](https://github.com/abhijaymishra07/sobi-os/releases) and run
 
 ```sh
-qemu-system-x86_64 -M q35 -m 256M -cdrom sobi-os-v0.11.0.iso -serial stdio
+qemu-system-x86_64 -M q35 -m 256M -cdrom sobi-os-v0.13.0.iso -serial stdio
 ```
 
 Then try:
 
 ```text
 $ help
-$ ls
+$ echo hello > /disk/note
 $ cat
 $ cat | upper
-$ uptime
+$ nc
+$ ps
 ```
+
+Reboot QEMU on the same disk image and `cat` still sees `/disk/note`. Attach
+virtio-blk and virtio-net as in `tests/disk_test.sh` and `tests/net_live_test.sh`.
 
 Other targets: `make test` (full QEMU suite), `make run` (headless, serial on
 stdio), `make run-uefi`, `make gdb`, `make help`.
@@ -205,10 +221,10 @@ docs/                 architecture, status, milestones, testing, limitations
 
 ## Roadmap
 
-Next up: mounting sobifs into the VFS at `/disk`, shell redirection and file
-utilities, socket system calls, interrupt-driven virtio, and asynchronous
-process creation. Further out: `fork` with copy-on-write, multicore, a
-security pass (SMEP/SMAP), and benchmarks. See [`docs/roadmap.md`](docs/roadmap.md).
+Job-ready demo path is done (`/disk`, sockets, `fork`/`exec`, COW, demand
+paging, IRQ virtio-net, CI benches). Still out of scope: SMP, microkernels,
+formal proofs, TLS, POSIX completeness, real hardware. See
+[`docs/roadmap.md`](docs/roadmap.md).
 
 ## Built with
 

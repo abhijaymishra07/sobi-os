@@ -4,6 +4,22 @@ Versions follow the milestone number (`0.<milestone>.<patch>`). Each
 milestone is documented with commands and observed output in
 [`docs/milestones.md`](docs/milestones.md).
 
+## [0.13.0] - 2026-12-11
+
+### Added
+- `fork` with copy-on-write, `exec`, demand paging for heap/stack, and frame
+  reclaim on `wait`.
+- Interrupt-driven virtio-net (I/O APIC) and CI `bench` numbers (ns/syscall,
+  context switches/s).
+
+## [0.12.0] - 2026-12-11
+
+### Added
+- sobifs mounted at `/disk`; user `open`/`read`/`write` persist across reboot.
+- Socket syscalls and `/bin/nc`; live UDP/TCP echo driven from userspace.
+- Asynchronous `spawn`, `waitpid` teardown of fds and address spaces.
+- Shell `mkdir`, `rm`, redirection, `ps`.
+
 ## [0.11.0] - 2026-11-14
 
 ### Added
@@ -75,4 +91,6 @@ milestone is documented with commands and observed output in
 ### Added
 - Limine boot, serial console, logging, panic, QEMU test harness.
 
+[0.13.0]: https://github.com/abhijaymishra07/sobi-os/releases/tag/v0.13.0
+[0.12.0]: https://github.com/abhijaymishra07/sobi-os/releases/tag/v0.12.0
 [0.11.0]: https://github.com/abhijaymishra07/sobi-os/releases/tag/v0.11.0

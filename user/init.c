@@ -6,6 +6,6 @@ int main(void)
         long pid = spawn("/bin/sh");
         if (pid < 0)
             exit(1);
-        waitpid();
+        waitpid(0);
     }
 }

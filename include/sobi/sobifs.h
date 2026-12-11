@@ -288,6 +288,9 @@ static inline __attribute__((unused)) int sobifs_journal_inspect(const uint8_t *
 void sobifs_attach(struct sobifs_dev *dev);
 int sobifs_format(struct sobifs_dev *dev);
 int sobifs_mount(struct sobifs_dev *dev);
+int sobifs_stat_path(const char *path, struct vfs_stat *st);
+int sobifs_readdir_path(const char *path, uint64_t index, struct vfs_dirent *out);
+int sobifs_is_mounted(void);
 int sobifs_create(const char *path);
 int sobifs_read(const char *path, uint64_t off, void *buf, uint32_t len);
 int sobifs_write(const char *path, uint64_t off, const void *buf, uint32_t len);

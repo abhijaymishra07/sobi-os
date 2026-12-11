@@ -10,6 +10,7 @@
 #define VMM_PCD     (1ULL << 4)
 #define VMM_GLOBAL  (1ULL << 8)
 #define VMM_NX      (1ULL << 63)
+#define VMM_COW     (1ULL << 9)
 
 #define VMM_MMIO_BASE  0xfffffe0000000000ULL
 #define VMM_STACK_BASE 0xfffffe8000000000ULL
@@ -28,5 +29,8 @@ void *vmm_map_mmio(uint64_t phys, uint64_t size);
 uint64_t vmm_alloc_stack(uint64_t pages);
 bool vmm_nx_supported(void);
 uint64_t vmm_kernel_cr3(void);
+uint64_t vmm_cow_fork(uint64_t src_cr3);
+bool vmm_cow_fault(uint64_t virt);
+void vmm_reset_user(uint64_t cr3);
 
 #endif

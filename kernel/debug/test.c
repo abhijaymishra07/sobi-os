@@ -52,134 +52,56 @@ void test_exit(uint8_t code)
     cpu_halt_forever();
 }
 
-static int bdev_read(void *ctx, uint64_t lba, void *buf, uint32_t n)
-{
-    return blk_read((uint32_t)(uintptr_t)ctx, lba, buf, n);
-}
-
-static int bdev_write(void *ctx, uint64_t lba, const void *buf, uint32_t n)
-{
-    return blk_write((uint32_t)(uintptr_t)ctx, lba, buf, n);
-}
-
-/* Two boots share one virtio disk image: the first formats and writes, the second reads back. */
+/* Two boots share one virtio disk image. Writes go through the VFS from a user program. */
 static void disk_test(bool first_boot)
 {
+    struct vfs_stat st;
+    char buf[64];
     if (block_init() < 1)
         panic("disk: no virtio-blk device");
-    struct sobifs_dev dev = {
-        .read = bdev_read, .write = bdev_write, .ctx = (void *)0, .nsectors = blk_capacity(0),
-    };
-    sobifs_attach(&dev);
-    char buf[64];
+    if (!sobifs_is_mounted())
+        panic("disk: /disk not mounted");
     if (first_boot) {
         block_self_test();
-        if (sobifs_format(&dev) != 0 || sobifs_mount(&dev) != 0)
-            panic("disk: format");
-        const char *msg = "written on boot 1";
-        if (sobifs_mkdir("/docs") != 0 || sobifs_create("/docs/note") != 0 ||
-            sobifs_write("/docs/note", 0, msg, (uint32_t)strlen(msg)) != (int)strlen(msg))
-            panic("disk: write");
-        if (sobifs_sync() != 0 || blk_sync(0) != 0)
-            panic("disk: sync");
-        pr_info("disk", "formatted and wrote /docs/note (cache hits %lu misses %lu)", cache_hits, cache_misses);
+        struct process *p = NULL;
+        if (elf_spawn_path("/bin/put", &p) < 0 || !p)
+            panic("disk: spawn put");
+        uint64_t start = timer_ticks();
+        while (p->alive && timer_ticks() < start + 200)
+            sched_yield();
+        if (p->alive || p->exit_status != 0)
+            panic("disk: put failed %d", p->exit_status);
+        if (vfs_stat("/disk/note", &st) != 0 || st.size < 10)
+            panic("disk: /disk/note missing after put");
+        pr_info("disk", "user wrote /disk/note (cache hits %lu misses %lu)", cache_hits, cache_misses);
         return;
     }
-    int replay = sobifs_replay(&dev);
-    if (replay < 0 || sobifs_mount(&dev) != 0)
-        panic("disk: mount after reboot (replay %d)", replay);
     memset(buf, 0, sizeof(buf));
-    int n = sobifs_read("/docs/note", 0, buf, sizeof(buf) - 1);
-    if (n != 17 || memcmp(buf, "written on boot 1", 17) != 0)
+    int n = sobifs_read("/note", 0, buf, sizeof(buf) - 1);
+    if (n < 10 || memcmp(buf, "hello-disk", 10) != 0)
         panic("disk: read back %d '%s'", n, buf);
     pr_info("disk", "read back after reboot: '%s'", buf);
 }
 
-#define NET_HOST 0x0A000202u
-#define NET_LIVE_UDP_PORT 47001
-#define NET_LIVE_TCP_PORT 47002
-
-static bool net_wait(uint64_t ms, int (*done)(void *), void *arg)
-{
-    uint64_t deadline = uptime_ms() + ms;
-    while (uptime_ms() < deadline) {
-        net_poll();
-        if (done(arg))
-            return true;
-        sched_sleep_ms(10);
-    }
-    return false;
-}
-
-struct udp_probe {
-    int sock;
-    char reply[32];
-    uint64_t next_send;
-};
-
-static int udp_echoed(void *arg)
-{
-    struct udp_probe *u = arg;
-    if (uptime_ms() >= u->next_send) {
-        (void)udp_sendto(u->sock, NET_HOST, NET_LIVE_UDP_PORT, "ping over udp", 13);
-        u->next_send = uptime_ms() + 200;
-    }
-    return udp_recvfrom(u->sock, u->reply, sizeof(u->reply) - 1, NULL, NULL) > 0;
-}
-
-static int tcp_established(void *arg)
-{
-    return tcp_sock_state(*(int *)arg) == TCP_ESTABLISHED;
-}
-
-struct tcp_probe {
-    int sock;
-    char reply[32];
-    int got;
-};
-
-static int tcp_echoed(void *arg)
-{
-    struct tcp_probe *t = arg;
-    int n = tcp_recv(t->sock, t->reply + t->got, sizeof(t->reply) - 1 - (size_t)t->got);
-    if (n > 0)
-        t->got += n;
-    return t->got >= 13;
-}
-
-/* Talks to echo servers on the host through QEMU user networking (10.0.2.2 is the host). */
+/* Talks to echo servers on the host through QEMU user networking via /bin/nc. */
 static void net_live_test(void)
 {
+    struct process *nc = NULL;
+    uint8_t mac[6];
+    uint64_t start;
     if (virtio_net_init() != 0)
         panic("net-live: no virtio-net device");
-    uint8_t mac[6];
     net_get_mac(mac);
     pr_info("net", "virtio-net up, mac %02x:%02x:%02x:%02x:%02x:%02x",
             mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
-
-    struct udp_probe u = { .sock = udp_bind(40000) };
-    if (u.sock < 0)
-        panic("net-live: udp bind");
-    if (!net_wait(5000, udp_echoed, &u))
-        panic("net-live: no udp reply");
-    if (memcmp(u.reply, "PING OVER UDP", 13) != 0)
-        panic("net-live: udp reply '%s'", u.reply);
-    pr_info("net", "udp echo from host: '%s'", u.reply);
-    udp_close(u.sock);
-
-    struct tcp_probe t = { .sock = tcp_connect(NET_HOST, NET_LIVE_TCP_PORT) };
-    if (t.sock < 0 || !net_wait(5000, tcp_established, &t.sock))
-        panic("net-live: tcp connect (state %d)", t.sock < 0 ? t.sock : tcp_sock_state(t.sock));
-    if (tcp_send(t.sock, "hello via tcp", 13) != 13)
-        panic("net-live: tcp send");
-    if (!net_wait(5000, tcp_echoed, &t))
-        panic("net-live: no tcp reply");
-    if (memcmp(t.reply, "HELLO VIA TCP", 13) != 0)
-        panic("net-live: tcp reply '%s'", t.reply);
-    pr_info("net", "tcp echo from host: '%s'", t.reply);
-    tcp_close(t.sock);
-    net_wait(300, tcp_established, &t.sock);
-    pr_info("net", "live checks passed");
+    if (elf_spawn_path_async("/bin/nc", NULL, NULL, &nc) < 0 || !nc)
+        panic("net-live: spawn nc");
+    start = timer_ticks();
+    while ((nc->alive || nc->worker) && timer_ticks() < start + 800)
+        sched_yield();
+    if (nc->alive || nc->exit_status != 0)
+        panic("net-live: nc status %d", nc->alive ? -1 : nc->exit_status);
+    pr_info("virtio", "irq count %lu", virtio_net_irq_count());
 }
 
 static bool cmdline_has(const char *cmdline, const char *key)
@@ -780,6 +702,16 @@ void test_run(const char *cmdline)
 
     if (cmdline_has(cmdline, "test=shell")) {
         shell_self_test();
+        test_exit(TEST_EXIT_CODE_PASS);
+    }
+
+    if (cmdline_has(cmdline, "test=fork")) {
+        fork_self_test();
+        test_exit(TEST_EXIT_CODE_PASS);
+    }
+
+    if (cmdline_has(cmdline, "test=bench")) {
+        bench_self_test();
         test_exit(TEST_EXIT_CODE_PASS);
     }
 

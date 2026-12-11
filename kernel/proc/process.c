@@ -12,6 +12,7 @@
 #include <sobi/panic.h>
 #include <sobi/string.h>
 #include <sobi/vfs.h>
+#include <sobi/pipe.h>
 
 extern void enter_user(uint64_t rip, uint64_t user_rsp);
 extern char user_resume[];
@@ -20,8 +21,27 @@ extern uint64_t syscall_stack_top;
 extern uint8_t syscall_stopped;
 
 static struct process *current_proc;
+static struct process *all_proc[64];
 static uint64_t next_pid = 1;
 static uint64_t int80_hits;
+
+static void proc_register(struct process *proc)
+{
+    for (int i = 0; i < 64; i++) {
+        if (!all_proc[i]) {
+            all_proc[i] = proc;
+            return;
+        }
+    }
+}
+
+static void proc_unregister(struct process *proc)
+{
+    for (int i = 0; i < 64; i++) {
+        if (all_proc[i] == proc)
+            all_proc[i] = NULL;
+    }
+}
 
 struct process *proc_current(void)
 {
@@ -53,6 +73,7 @@ struct process *proc_create(struct process *parent)
         proc->sibling = parent->child;
         parent->child = proc;
     }
+    proc_register(proc);
     return proc;
 }
 
@@ -104,6 +125,142 @@ void proc_enter(struct process *proc, uint64_t rip, uint64_t user_rsp)
     vmm_switch(prev && prev->cr3 ? prev->cr3 : vmm_kernel_cr3());
 }
 
+void proc_destroy(struct process *proc)
+{
+    struct vfs_filetable *ft;
+    if (!proc)
+        return;
+    if (proc->parent) {
+        struct process **pp = &proc->parent->child;
+        while (*pp) {
+            if (*pp == proc) {
+                *pp = proc->sibling;
+                break;
+            }
+            pp = &(*pp)->sibling;
+        }
+    }
+    ft = proc->files;
+    if (ft) {
+        for (int i = 0; i < VFS_MAX_FDS; i++) {
+            if (ft->files[i].used)
+                vfs_close(ft, i);
+        }
+        kfree(ft);
+        proc->files = NULL;
+    }
+    if (proc->out_pipe) {
+        pipe_close(proc->out_pipe, PIPE_END_WRITE);
+        proc->out_pipe = NULL;
+    }
+    if (proc->in_pipe) {
+        pipe_close(proc->in_pipe, PIPE_END_READ);
+        proc->in_pipe = NULL;
+    }
+    vmm_destroy_address_space(proc->cr3);
+    proc->cr3 = 0;
+    proc_unregister(proc);
+    kfree(proc);
+}
+
+int proc_format_ps(char *buf, size_t n)
+{
+    size_t off = 0;
+    int wrote;
+    if (!buf || n == 0)
+        return 0;
+    wrote = ksnprintf(buf, n, "pid ppid st\n");
+    if (wrote > 0)
+        off = (size_t)wrote < n ? (size_t)wrote : n - 1;
+    for (int i = 0; i < 64 && off + 1 < n; i++) {
+        struct process *p = all_proc[i];
+        if (!p)
+            continue;
+        wrote = ksnprintf(buf + off, n - off, "%lu %lu %s\n", p->pid, p->ppid, p->alive ? "run" : "zomb");
+        if (wrote > 0)
+            off += (size_t)wrote < n - off ? (size_t)wrote : n - off - 1;
+    }
+    return (int)off;
+}
+
+void fork_resume(void *arg)
+{
+    struct process *child = arg;
+    struct task *t = sched_current();
+    t->proc = child;
+    t->cr3 = child->cr3;
+    proc_switch(child);
+    enter_user(child->user_rip, child->user_rsp);
+    child->worker = false;
+    task_exit(child->exit_status);
+}
+
+struct process *proc_fork(struct process *parent)
+{
+    struct process *child;
+    struct vfs_filetable *src;
+    struct vfs_filetable *dst;
+    if (!parent)
+        return NULL;
+    child = kzalloc(sizeof(*child));
+    if (!child)
+        return NULL;
+    child->cr3 = vmm_cow_fork(parent->cr3);
+    if (!child->cr3) {
+        kfree(child);
+        return NULL;
+    }
+    child->pid = next_pid++;
+    child->alive = true;
+    child->brk = parent->brk;
+    child->ppid = parent->pid;
+    child->parent = parent;
+    child->sibling = parent->child;
+    parent->child = child;
+    child->in_pipe = parent->in_pipe;
+    child->out_pipe = parent->out_pipe;
+    child->user_rip = parent->user_rip;
+    child->user_rsp = parent->user_rsp;
+    child->user_rflags = parent->user_rflags;
+    src = parent->files;
+    dst = vfs_table_new();
+    child->files = dst;
+    if (src && dst) {
+        for (int i = 0; i < VFS_MAX_FDS; i++) {
+            if (!src->files[i].used)
+                continue;
+            dst->files[i] = src->files[i];
+            if (dst->files[i].vn)
+                dst->files[i].vn->ref++;
+        }
+    }
+    proc_register(child);
+    return child;
+}
+
+bool proc_handle_fault(struct int_frame *frame)
+{
+    uint64_t va = cpu_read_cr2() & ~(PAGE_SIZE - 1);
+    if (frame->vector != 14 || (frame->cs & 3) != 3)
+        return false;
+    if ((frame->error & PF_WRITE) && vmm_cow_fault(va))
+        return true;
+    if (!(frame->error & PF_PRESENT) && current_proc) {
+        uint64_t stack_lo = USER_STACK_TOP - 16ULL * PAGE_SIZE;
+        if (va >= stack_lo && va < USER_STACK_TOP) {
+            uint64_t frame_phys = pmm_alloc();
+            if (frame_phys && vmm_map(va, frame_phys, 1, VMM_USER | VMM_WRITE | VMM_NX))
+                return true;
+        }
+        if (va >= USER_IMAGE && va < current_proc->brk) {
+            uint64_t frame_phys = pmm_alloc();
+            if (frame_phys && vmm_map(va, frame_phys, 1, VMM_USER | VMM_WRITE | VMM_NX))
+                return true;
+        }
+    }
+    return false;
+}
+
 bool proc_user_trap(struct int_frame *frame)
 {
     if ((frame->cs & 3) != 3)
@@ -112,6 +269,8 @@ bool proc_user_trap(struct int_frame *frame)
         int80_hits++;
     } else if (frame->vector >= 32) {
         return false;
+    } else if (proc_handle_fault(frame)) {
+        return true;
     } else {
         if (frame->vector == 14)
             trace_event(TRACE_PAGEFAULT, current_proc ? current_proc->pid : 0, cpu_read_cr2());

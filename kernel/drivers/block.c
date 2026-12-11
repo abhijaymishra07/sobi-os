@@ -152,12 +152,16 @@ uint32_t blk_count(void)
 
 int block_init(void)
 {
-    if (pci_count() == 0)
-        pci_scan();
-    for (uint32_t i = 0; i < pci_count(); i++) {
-        struct pci_dev *p = pci_get(i);
-        if (virtio_blk_match(p))
-            virtio_blk_attach(p);
+    static bool started;
+    if (!started) {
+        if (pci_count() == 0)
+            pci_scan();
+        for (uint32_t i = 0; i < pci_count(); i++) {
+            struct pci_dev *p = pci_get(i);
+            if (virtio_blk_match(p))
+                virtio_blk_attach(p);
+        }
+        started = true;
     }
     return (int)ndevs;
 }

@@ -22,6 +22,7 @@ static uint64_t kernel_pml4;
 static uint64_t mmio_next = VMM_MMIO_BASE;
 static uint64_t stack_next = VMM_STACK_BASE;
 static bool nx_ok;
+static int pref_sub(uint64_t phys);
 
 static uint64_t *as_virt(uint64_t phys)
 {
@@ -96,7 +97,7 @@ static void free_tree(uint64_t table_phys, int level)
         uint64_t child = PTE_ADDR(table[i]);
         if (level > 0)
             free_tree(child, level - 1);
-        else
+        else if ((table[i] & VMM_COW) ? pref_sub(child) : 1)
             pmm_free(child);
         table[i] = 0;
     }
@@ -274,6 +275,153 @@ bool vmm_protect(uint64_t virt, uint64_t pages, uint64_t flags)
         invlpg(v);
     }
     return true;
+}
+
+#define PREF_MAX 2048
+static struct {
+    uint64_t phys;
+    uint32_t n;
+} pref[PREF_MAX];
+
+static void pref_add(uint64_t phys)
+{
+    phys &= ~0xfffULL;
+    for (int i = 0; i < PREF_MAX; i++) {
+        if (pref[i].phys == phys) {
+            pref[i].n++;
+            return;
+        }
+    }
+    for (int i = 0; i < PREF_MAX; i++) {
+        if (pref[i].n == 0) {
+            pref[i].phys = phys;
+            pref[i].n = 2;
+            return;
+        }
+    }
+}
+
+static int pref_sub(uint64_t phys)
+{
+    phys &= ~0xfffULL;
+    for (int i = 0; i < PREF_MAX; i++) {
+        if (pref[i].phys == phys && pref[i].n) {
+            pref[i].n--;
+            if (pref[i].n == 0) {
+                pref[i].phys = 0;
+                return 1;
+            }
+            return 0;
+        }
+    }
+    return 0;
+}
+
+static uint64_t cow_copy_table(uint64_t src_phys, uint64_t *src_live, int level)
+{
+    uint64_t dst = pmm_alloc();
+    uint64_t *s;
+    uint64_t *d;
+    if (!dst)
+        return 0;
+    s = as_virt(src_phys);
+    d = as_virt(dst);
+    memset(d, 0, PAGE_SIZE);
+    for (int i = 0; i < 512; i++) {
+        uint64_t e = s[i];
+        uint64_t child;
+        uint64_t copied;
+        if (!(e & VMM_PRESENT))
+            continue;
+        child = PTE_ADDR(e);
+        if (level > 0) {
+            copied = cow_copy_table(child, &s[i], level - 1);
+            if (!copied)
+                return 0;
+            d[i] = copied | (e & ~0x000ffffffffff000ULL);
+        } else {
+            uint64_t flags = e & ~0x000ffffffffff000ULL;
+            pref_add(child);
+            if (e & VMM_WRITE) {
+                flags = (flags | VMM_COW) & ~VMM_WRITE;
+                s[i] = child | flags;
+                d[i] = child | flags;
+            } else {
+                d[i] = e;
+            }
+        }
+    }
+    (void)src_live;
+    return dst;
+}
+
+uint64_t vmm_cow_fork(uint64_t src_cr3)
+{
+    uint64_t dst = pmm_alloc();
+    uint64_t *s;
+    uint64_t *d;
+    if (!dst)
+        return 0;
+    src_cr3 &= ~0xfffULL;
+    s = as_virt(src_cr3);
+    d = as_virt(dst);
+    memset(d, 0, PAGE_SIZE);
+    for (int i = 256; i < 512; i++)
+        d[i] = s[i];
+    for (int i = 0; i < 256; i++) {
+        if (!(s[i] & VMM_PRESENT))
+            continue;
+        uint64_t copied = cow_copy_table(PTE_ADDR(s[i]), &s[i], 2);
+        if (!copied)
+            return 0;
+        d[i] = copied | (s[i] & ~0x000ffffffffff000ULL);
+    }
+    __asm__ volatile("mov %0, %%cr3" : : "r"(src_cr3) : "memory");
+    return dst;
+}
+
+bool vmm_cow_fault(uint64_t virt)
+{
+    uint64_t *pt = leaf_table(virt, false);
+    uint64_t slot;
+    uint64_t e;
+    uint64_t old;
+    uint64_t neu;
+    uint8_t *src;
+    uint8_t *dst;
+    if (!pt)
+        return false;
+    slot = IDX(virt, 12);
+    e = pt[slot];
+    if (!(e & VMM_PRESENT) || !(e & VMM_COW))
+        return false;
+    old = PTE_ADDR(e);
+    neu = pmm_alloc();
+    if (!neu)
+        return false;
+    src = (uint8_t *)(hhdm + old);
+    dst = (uint8_t *)(hhdm + neu);
+    memcpy(dst, src, PAGE_SIZE);
+    pt[slot] = neu | ((e | VMM_WRITE) & ~VMM_COW);
+    if (pref_sub(old))
+        pmm_free(old);
+    invlpg(virt);
+    return true;
+}
+
+void vmm_reset_user(uint64_t cr3)
+{
+    uint64_t *pml4;
+    cr3 &= ~0xfffULL;
+    if (!cr3)
+        return;
+    pml4 = as_virt(cr3);
+    for (int i = 0; i < 256; i++) {
+        if (!(pml4[i] & VMM_PRESENT))
+            continue;
+        free_tree(PTE_ADDR(pml4[i]), 2);
+        pml4[i] = 0;
+    }
 }
 
 bool vmm_translate(uint64_t virt, uint64_t *phys, uint64_t *flags)

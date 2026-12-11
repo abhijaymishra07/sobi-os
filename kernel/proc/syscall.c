@@ -16,6 +16,7 @@
 #include <sobi/pipe.h>
 #include <sobi/trace.h>
 #include <sobi/console.h>
+#include <sobi/net.h>
 
 #define MSR_EFER  0xC0000080
 #define MSR_STAR  0xC0000081
@@ -35,10 +36,13 @@ struct sc_args {
 
 extern char syscall_entry[];
 extern uint8_t syscall_stopped;
+extern uint64_t syscall_user_rip;
+extern uint64_t syscall_user_rsp;
+extern uint64_t syscall_user_rflags;
 
 int64_t syscall_dispatch(struct sc_args *args);
 
-static char input_buf[64];
+static char input_buf[256];
 static unsigned input_r;
 static unsigned input_w;
 
@@ -66,12 +70,42 @@ static int64_t copy_user_path(uint64_t ptr, char *dst, size_t max)
     return 0;
 }
 
+static bool fd_is_sock(struct vfs_file *f)
+{
+    return f && f->used && (f->flags & VFS_FD_SOCK);
+}
+
+static int sock_id(struct vfs_file *f)
+{
+    return (int)f->pos;
+}
+
+static int64_t fd_sock_io(struct vfs_file *f, void *kbuf, size_t len, bool wr)
+{
+    int n;
+    uint64_t until = uptime_ms() + 5000;
+    for (;;) {
+        net_poll();
+        if (f->flags & VFS_FD_TCP) {
+            n = wr ? tcp_send(sock_id(f), kbuf, len) : tcp_recv(sock_id(f), kbuf, len);
+        } else if (wr) {
+            uintptr_t packed = (uintptr_t)f->vn;
+            n = udp_sendto(sock_id(f), (uint32_t)(packed >> 16), (uint16_t)(packed & 0xFFFFu), kbuf, len);
+        } else {
+            n = udp_recvfrom(sock_id(f), kbuf, len, NULL, NULL);
+        }
+        if (n != -EAGAIN)
+            return n;
+        if (uptime_ms() >= until)
+            return -EAGAIN;
+        sched_yield();
+    }
+}
+
 static int64_t sys_write(uint64_t fd, uint64_t ptr, uint64_t len)
 {
-    if (fd >= 3) {
-        struct vfs_filetable *ft = current_files();
-        if (!ft)
-            return -EBADF;
+    struct vfs_filetable *ft = current_files();
+    if (ft && fd < VFS_MAX_FDS && ft->files[fd].used) {
         if (len > 4096)
             return -EINVAL;
         if (!user_range_ok((void *)ptr, (size_t)len))
@@ -79,6 +113,8 @@ static int64_t sys_write(uint64_t fd, uint64_t ptr, uint64_t len)
         char buf[4096];
         if (len && copy_from_user(buf, (void *)ptr, (size_t)len) != 0)
             return -EFAULT;
+        if (fd_is_sock(&ft->files[fd]))
+            return fd_sock_io(&ft->files[fd], buf, (size_t)len, true);
         return vfs_write(ft, (int)fd, buf, (size_t)len);
     }
     if (fd != 1 && fd != 2)
@@ -100,16 +136,18 @@ static int64_t sys_write(uint64_t fd, uint64_t ptr, uint64_t len)
 
 static int64_t sys_read(uint64_t fd, uint64_t ptr, uint64_t len)
 {
-    if (fd >= 3) {
-        struct vfs_filetable *ft = current_files();
-        if (!ft)
-            return -EBADF;
+    struct vfs_filetable *ft = current_files();
+    if (ft && fd < VFS_MAX_FDS && ft->files[fd].used) {
         if (len > 4096)
             return -EINVAL;
         if (!user_range_ok((void *)ptr, (size_t)len))
             return -EFAULT;
         char buf[4096];
-        int n = vfs_read(ft, (int)fd, buf, (size_t)len);
+        int n;
+        if (fd_is_sock(&ft->files[fd]))
+            n = (int)fd_sock_io(&ft->files[fd], buf, (size_t)len, false);
+        else
+            n = vfs_read(ft, (int)fd, buf, (size_t)len);
         if (n > 0 && copy_to_user((void *)ptr, buf, (size_t)n) != 0)
             return -EFAULT;
         return n;
@@ -167,22 +205,37 @@ static int64_t sys_pipeline(uint64_t upath_a, uint64_t upath_b)
     rc = elf_spawn_path_async(b, p, NULL, &pb);
     if (rc < 0)
         pipe_close(p, PIPE_END_READ);
-    while (pa->alive || (pb && pb->alive))
+    while (pa->alive || pa->worker || (pb && (pb->alive || pb->worker)))
         sched_yield();
-    return rc < 0 ? rc : pb->exit_status;
+    {
+        int st = rc < 0 ? rc : (pb ? pb->exit_status : -ECHILD);
+        if (pa)
+            proc_destroy(pa);
+        if (pb)
+            proc_destroy(pb);
+        return st;
+    }
 }
 
-static int64_t sys_wait(void)
+static int64_t sys_wait(uint64_t pid)
 {
     struct process *self = proc_current();
     if (!self)
         return -ECHILD;
     for (;;) {
         bool pending = false;
-        for (struct process *c = self->child; c; c = c->sibling) {
-            if (!c->alive)
-                return c->exit_status;
-            pending = true;
+        struct process *c = self->child;
+        while (c) {
+            struct process *next = c->sibling;
+            bool match = (pid == 0 || pid == (uint64_t)-1 || c->pid == pid);
+            if (match && !c->alive && !c->worker) {
+                int st = c->exit_status;
+                proc_destroy(c);
+                return st;
+            }
+            if (match && c->alive)
+                pending = true;
+            c = next;
         }
         if (!pending)
             return -ECHILD;
@@ -190,9 +243,163 @@ static int64_t sys_wait(void)
     }
 }
 
+struct sockaddr_in {
+    uint16_t family;
+    uint16_t port;
+    uint32_t addr;
+};
+
+static int64_t sys_socket(uint64_t family, uint64_t type)
+{
+    struct vfs_filetable *ft = current_files();
+    int fd;
+    int sock;
+    if (!ft)
+        return -EBADF;
+    if (family != AF_INET)
+        return -EINVAL;
+    fd = vfs_alloc_fd(ft);
+    if (fd < 0)
+        return fd;
+    if (type == SOCK_DGRAM) {
+        sock = udp_bind(0);
+        if (sock < 0)
+            return sock;
+        ft->files[fd].used = true;
+        ft->files[fd].vn = NULL;
+        ft->files[fd].flags = VFS_FD_SOCK | O_RDWR;
+        ft->files[fd].pos = (uint64_t)sock;
+        return fd;
+    }
+    if (type != SOCK_STREAM)
+        return -EINVAL;
+    ft->files[fd].used = true;
+    ft->files[fd].vn = NULL;
+    ft->files[fd].flags = VFS_FD_SOCK | VFS_FD_TCP | O_RDWR;
+    ft->files[fd].pos = (uint64_t)-1;
+    return fd;
+}
+
+static int64_t sys_bind(uint64_t fd, uint64_t uaddr)
+{
+    struct vfs_filetable *ft = current_files();
+    struct sockaddr_in sa;
+    int sock;
+    if (!ft || fd >= VFS_MAX_FDS || !ft->files[fd].used || !fd_is_sock(&ft->files[fd]))
+        return -ENOTSOCK;
+    if (copy_from_user(&sa, (void *)uaddr, sizeof(sa)) != 0)
+        return -EFAULT;
+    if (ft->files[fd].flags & VFS_FD_TCP) {
+        sock = tcp_listen(sa.port);
+        if (sock < 0)
+            return sock;
+        ft->files[fd].pos = (uint64_t)sock;
+        return 0;
+    }
+    udp_close(sock_id(&ft->files[fd]));
+    sock = udp_bind(sa.port);
+    if (sock < 0)
+        return sock;
+    ft->files[fd].pos = (uint64_t)sock;
+    return 0;
+}
+
+static int64_t sys_connect(uint64_t fd, uint64_t uaddr)
+{
+    struct vfs_filetable *ft = current_files();
+    struct sockaddr_in sa;
+    int sock;
+    uint64_t until;
+    if (!ft || fd >= VFS_MAX_FDS || !ft->files[fd].used || !fd_is_sock(&ft->files[fd]))
+        return -ENOTSOCK;
+    if (copy_from_user(&sa, (void *)uaddr, sizeof(sa)) != 0)
+        return -EFAULT;
+    if (ft->files[fd].flags & VFS_FD_TCP) {
+        sock = tcp_connect(sa.addr, sa.port);
+        if (sock < 0)
+            return sock;
+        ft->files[fd].pos = (uint64_t)sock;
+        until = uptime_ms() + 5000;
+        while (tcp_sock_state(sock) != TCP_ESTABLISHED) {
+            net_poll();
+            if (uptime_ms() >= until)
+                return -ETIMEDOUT;
+            if (tcp_sock_state(sock) == TCP_CLOSED)
+                return -ECONNREFUSED;
+            sched_yield();
+        }
+        return 0;
+    }
+    /* UDP: remember peer in unused vnode pointer bits via pos high... store in flags low unused: keep last peer in pos high 32? */
+    ft->files[fd].vn = (struct vfs_vnode *)(uintptr_t)(((uint64_t)sa.addr << 16) | sa.port);
+    return 0;
+}
+
+static int64_t sys_send(uint64_t fd, uint64_t ptr, uint64_t len, uint64_t uaddr)
+{
+    struct vfs_filetable *ft = current_files();
+    struct sockaddr_in sa;
+    char buf[4096];
+    int n;
+    if (!ft || fd >= VFS_MAX_FDS || !ft->files[fd].used || !fd_is_sock(&ft->files[fd]))
+        return -ENOTSOCK;
+    if (len > 4096)
+        return -EINVAL;
+    if (!user_range_ok((void *)ptr, (size_t)len))
+        return -EFAULT;
+    if (len && copy_from_user(buf, (void *)ptr, (size_t)len) != 0)
+        return -EFAULT;
+    if (ft->files[fd].flags & VFS_FD_TCP)
+        return fd_sock_io(&ft->files[fd], buf, (size_t)len, true);
+    if (uaddr) {
+        if (copy_from_user(&sa, (void *)uaddr, sizeof(sa)) != 0)
+            return -EFAULT;
+    } else {
+        uintptr_t packed = (uintptr_t)ft->files[fd].vn;
+        sa.addr = (uint32_t)(packed >> 16);
+        sa.port = (uint16_t)(packed & 0xFFFF);
+    }
+    until_send:
+    net_poll();
+    n = udp_sendto(sock_id(&ft->files[fd]), sa.addr, sa.port, buf, (size_t)len);
+    if (n == -EAGAIN) {
+        sched_yield();
+        goto until_send;
+    }
+    return n;
+}
+
+static int64_t sys_recv(uint64_t fd, uint64_t ptr, uint64_t len)
+{
+    return sys_read(fd, ptr, len);
+}
+
+static int64_t sys_close(uint64_t fd)
+{
+    struct vfs_filetable *ft = current_files();
+    if (!ft)
+        return -EBADF;
+    if (fd < VFS_MAX_FDS && ft->files[fd].used && fd_is_sock(&ft->files[fd])) {
+        if (ft->files[fd].flags & VFS_FD_TCP) {
+            if ((int)ft->files[fd].pos >= 0)
+                tcp_close(sock_id(&ft->files[fd]));
+        } else {
+            udp_close(sock_id(&ft->files[fd]));
+        }
+        ft->files[fd].vn = NULL;
+    }
+    return vfs_close(ft, (int)fd);
+}
+
 int64_t syscall_dispatch(struct sc_args *args)
 {
-    trace_event(TRACE_SYSCALL, args->num, proc_current() ? proc_current()->pid : 0);
+    struct process *self = proc_current();
+    trace_event(TRACE_SYSCALL, args->num, self ? self->pid : 0);
+    if (self) {
+        self->user_rip = syscall_user_rip;
+        self->user_rsp = syscall_user_rsp;
+        self->user_rflags = syscall_user_rflags ? syscall_user_rflags : 0x202;
+    }
     switch (args->num) {
     case SYS_EXIT:
         if (proc_current()) {
@@ -210,10 +417,67 @@ int64_t syscall_dispatch(struct sc_args *args)
         if (copy_user_path(args->a0, path, sizeof(path)) != 0)
             return -EFAULT;
         struct process *child = NULL;
-        return elf_spawn_path(path, &child);
+        return elf_spawn_path_async(path, NULL, NULL, &child);
     }
     case SYS_WAIT:
-        return sys_wait();
+        return sys_wait(args->a0);
+    case SYS_SOCKET:
+        return sys_socket(args->a0, args->a1);
+    case SYS_BIND:
+        return sys_bind(args->a0, args->a1);
+    case SYS_CONNECT:
+        return sys_connect(args->a0, args->a1);
+    case SYS_SEND:
+        return sys_send(args->a0, args->a1, args->a2, args->a3);
+    case SYS_RECV:
+        return sys_recv(args->a0, args->a1, args->a2);
+    case SYS_FORK: {
+        struct process *child;
+        struct task *t;
+        if (!self)
+            return -EINVAL;
+        child = proc_fork(self);
+        if (!child)
+            return -ENOMEM;
+        child->user_rip = syscall_user_rip;
+        child->user_rsp = syscall_user_rsp;
+        child->user_rflags = syscall_user_rflags ? syscall_user_rflags : 0x202;
+        child->worker = true;
+        preempt_disable();
+        t = task_create(fork_resume, child, "fork");
+        if (!t) {
+            preempt_enable();
+            proc_destroy(child);
+            return -ENOMEM;
+        }
+        t->proc = child;
+        t->cr3 = child->cr3;
+        preempt_enable();
+        return (int64_t)child->pid;
+    }
+    case SYS_EXEC: {
+        char path[VFS_PATH_MAX];
+        if (copy_user_path(args->a0, path, sizeof(path)) != 0)
+            return -EFAULT;
+        return elf_exec_path(path);
+    }
+    case SYS_PS: {
+        char buf[512];
+        int n = proc_format_ps(buf, sizeof(buf));
+        if (args->a1 == 0 || args->a1 > 512)
+            args->a1 = (uint64_t)n;
+        if ((size_t)n > (size_t)args->a1)
+            n = (int)args->a1;
+        if (copy_to_user((void *)args->a0, buf, (size_t)n) != 0)
+            return -EFAULT;
+        return n;
+    }
+    case SYS_DUP2: {
+        struct vfs_filetable *ft = current_files();
+        if (!ft)
+            return -EBADF;
+        return vfs_dup2(ft, (int)args->a0, (int)args->a1);
+    }
     case SYS_PIPELINE:
         return sys_pipeline(args->a0, args->a1);
     case SYS_READ:
@@ -237,12 +501,8 @@ int64_t syscall_dispatch(struct sc_args *args)
             return -EBADF;
         return vfs_open(ft, path, (int)args->a1);
     }
-    case SYS_CLOSE: {
-        struct vfs_filetable *ft = current_files();
-        if (!ft)
-            return -EBADF;
-        return vfs_close(ft, (int)args->a0);
-    }
+    case SYS_CLOSE:
+        return sys_close(args->a0);
     case SYS_LSEEK: {
         struct vfs_filetable *ft = current_files();
         if (!ft)
@@ -282,7 +542,6 @@ int64_t syscall_dispatch(struct sc_args *args)
         return copy_to_user((void *)args->a1, &ent, sizeof(ent)) != 0 ? -EFAULT : 0;
     }
     case SYS_SBRK: {
-        struct process *self = proc_current();
         if (!self)
             return -EINVAL;
         uint64_t old = self->brk;
@@ -350,17 +609,16 @@ void syscall_self_test(void)
     proc_enter(child, USER_IMAGE, USER_STACK_TOP - 16);
     if (child->alive || child->exit_status != 42)
         panic("syscall: user exit status %d", child->exit_status);
-    proc_switch(parent);
-    int64_t waited = syscall_invoke(SYS_WAIT, 0, 0, 0, 0, 0, 0);
-    if (waited != 42)
-        panic("syscall: wait returned %ld", (long)waited);
-    pr_info("test", "syscall: wait 42");
-
     proc_switch(child);
     int64_t pid = syscall_invoke(SYS_GETPID, 0, 0, 0, 0, 0, 0);
     if (pid != (int64_t)child->pid)
         panic("syscall: getpid mismatch");
     pr_info("test", "syscall: getpid ok");
+    proc_switch(parent);
+    int64_t waited = syscall_invoke(SYS_WAIT, 0, 0, 0, 0, 0, 0);
+    if (waited != 42)
+        panic("syscall: wait returned %ld", (long)waited);
+    pr_info("test", "syscall: wait 42");
     if (syscall_invoke(999, 0, 0, 0, 0, 0, 0) != -ENOSYS)
         panic("syscall: bad number accepted");
     pr_info("test", "syscall: bad number");
@@ -379,7 +637,16 @@ void syscall_self_test(void)
     if (syscall_invoke(SYS_SPAWN, 0, 0, 0, 0, 0, 0) != -EFAULT)
         panic("syscall: spawn null path accepted");
     static const char missing[] = "/no/such/program";
-    memcpy((void *)(boot_info->hhdm_offset + stack), missing, sizeof(missing));
+    {
+        uint64_t pstack = pmm_alloc();
+        if (!pstack)
+            panic("syscall: parent stack");
+        vmm_switch(parent->cr3);
+        if (!vmm_map(USER_STACK_TOP - PAGE_SIZE, pstack, 1, VMM_USER | VMM_WRITE | VMM_NX))
+            panic("syscall: parent map");
+        memcpy((void *)(boot_info->hhdm_offset + pstack), missing, sizeof(missing));
+        (void)back;
+    }
     if (syscall_invoke(SYS_SPAWN, USER_STACK_TOP - PAGE_SIZE, 0, 0, 0, 0, 0) != -ENOENT)
         panic("syscall: spawn of missing file");
     pr_info("test", "syscall: spawn errors");

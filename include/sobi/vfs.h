@@ -19,12 +19,15 @@
 #define EROFS        30
 #define ENAMETOOLONG 36
 #define ENOTEMPTY    39
+#define ENOTSOCK     88
 
 #define O_RDONLY    0
 #define O_WRONLY    1
 #define O_RDWR      2
 #define O_CREAT     0x40
 #define O_DIRECTORY 0x10000
+#define VFS_FD_SOCK 0x40000
+#define VFS_FD_TCP  0x80000
 
 #define SEEK_SET 0
 #define SEEK_CUR 1
@@ -93,9 +96,12 @@ struct vfs_filetable {
 
 void vfs_set_initramfs(const void *data, size_t len);
 void vfs_init(void);
+void vfs_bind(const char *name, struct vfs_vnode *vn);
+void vfs_mount_disk(void);
 struct vfs_filetable *vfs_table_new(void);
 void vfs_self_test(void);
 
+int vfs_alloc_fd(struct vfs_filetable *ft);
 int vfs_open(struct vfs_filetable *ft, const char *path, int flags);
 int vfs_close(struct vfs_filetable *ft, int fd);
 int vfs_read(struct vfs_filetable *ft, int fd, void *buf, size_t len);

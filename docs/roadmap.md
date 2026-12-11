@@ -33,9 +33,10 @@ Process creation is `spawn` first; `fork` waits for copy-on-write.
 | Keyboard and framebuffer console through the I/O APIC | done |
 | Observability: event log, syscall/context-switch/page-fault counters, scheduler latency | done in the kernel; shell command planned |
 | Networking: virtio-net, Ethernet, ARP, IPv4, ICMP, UDP, TCP | done; socket syscalls planned |
-| Mount sobifs at `/disk`, shell redirection, file utilities | next |
-| Interrupt-driven virtio, asynchronous `spawn`, process memory reclamation | planned |
-| `fork` with copy-on-write, demand paging, memory-mapped files | planned |
+| Mount sobifs at `/disk`, shell redirection, file utilities | done |
+| Interrupt-driven virtio-net, asynchronous `spawn`, process memory reclamation | done |
+| `fork` with copy-on-write, `exec`, demand paging | done |
+| Memory-mapped files | planned |
 | Multicore: AP startup, per-CPU data, IPIs, TLB shootdown, SMP scheduling | planned |
 | Security audit and fault injection; documented threat model | planned |
 | Benchmarks: syscall overhead, context switch, allocation, process launch | planned |

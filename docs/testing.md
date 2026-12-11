@@ -56,7 +56,7 @@ Scenario selection uses the Limine `cmdline:` key: `scripts/mkiso.sh` appends
 
 ## Current scenarios
 
-`make test` runs `verify-elf` and then 28 QEMU scenarios. `disk` and
+`make test` runs `verify-elf` and then 30+ QEMU scenarios. `disk` and
 `net-live` attach extra QEMU devices through `SOBI_QEMU_EXTRA` (a temporary
 virtio-blk image, and virtio-net on QEMU user networking with echo servers on
 the host).
@@ -88,6 +88,8 @@ the host).
 | `trace` | `trace_test.sh` | `test=trace` | PASS | ring buffer + live scheduler/syscall hooks |
 | `user` | `user_test.sh` | `test=user` | PASS | ring 3 entry, isolation, user fault kills process |
 | `vfs` | `vfs_test.sh` | `test=vfs` | PASS | lookup, EOF, tmpfs, fd limit |
+| `fork` | `fork_test.sh` | `test=fork` | PASS | COW isolation, exec, demand paging |
+| `bench` | `bench_test.sh` | `test=bench` | PASS | syscall ns and context-switch rate |
 | `vmm` | `vmm_test.sh` | `test=vmm` | PASS | map/unmap/protect, W^X, NX faults, guard pages |
 | `kheap` | `vmm_test.sh` | `test=kheap` | PASS | slab heap alignment, reuse, stress |
 | `kheap-dbl` | `vmm_test.sh` | `test=kheap-dbl` | PANIC | heap double free panics |

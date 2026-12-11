@@ -113,7 +113,7 @@ verify-elf: $(KERNEL)
 USER_CC := gcc
 USER_CFLAGS := -ffreestanding -fno-stack-protector -fno-pic -fno-pie -m64 -mno-red-zone
 USER_CFLAGS += -fno-unwind-tables -fno-asynchronous-unwind-tables -Wall -Werror -nostdlib
-USER_CMDS := hello echo cat ls sh init spin upper
+USER_CMDS := hello echo cat ls sh init spin upper put get nc ps forkt exect demand
 
 .PHONY: user
 
